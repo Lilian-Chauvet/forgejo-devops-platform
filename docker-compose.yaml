@@ -1,0 +1,132 @@
+services:
+  docker-in-docker:
+    image: docker:29.9.3-dind
+    hostname: docker
+    privileged: true
+    restart: unless-stopped
+    command: ["--insecure-registry=forgejo.local:3000"]   # pour pouvoir pousser des images dans le container registry
+
+    # application LogisticoTrain déployée par le job "deploy" dans ce dind (front sur FRONT_PORT=8088)
+    ports:
+      - "8088:8088"
+
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+      DOCKER_TLS_SAN: DNS:dind.docker.internal
+
+    volumes:
+      - docker_certs_ca:/certs/ca
+      - docker_certs_client:/certs/client
+      - docker_data:/var/lib/docker
+
+    networks:
+      dindnet:
+        aliases:
+          - docker
+
+    healthcheck:
+      test: ["CMD-SHELL", "docker info >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+
+
+  runner:
+    image: data.forgejo.org/forgejo/runner:13
+    container_name: forgejo-runner
+    restart: unless-stopped
+
+    depends_on:
+      forgejo:
+        condition: service_healthy
+      docker-in-docker:
+        condition: service_healthy
+
+    environment:
+      DOCKER_HOST: tcp://docker:2376
+      DOCKER_CERT_PATH: /certs/client
+      DOCKER_TLS_VERIFY: "1"
+
+    volumes:
+      - ./data:/data
+      - docker_certs_client:/certs/client:ro
+
+    networks:
+      dindnet:
+        aliases:
+          - forgejo-runner.local   # serveur de cache (cache.host de data/runner-config.yml), joignable depuis les jobs
+
+    command: ["forgejo-runner", "daemon", "--config", "/data/runner-config.yml"]
+
+
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:16.0.6
+    container_name: forgejo
+    hostname: forgejo.local
+    restart: unless-stopped
+    environment:
+      FORGEJO__server__ROOT_URL: http://forgejo.local:3000/
+      FORGEJO__server__DOMAIN: forgejo.local
+    ports:
+      - "3000:3000"
+      - "8001:443"
+    networks:
+      dindnet:
+        aliases:
+          - forgejo.local   # nécessaire pour que dind connaisse forgejo pour pousse des images dans le registry
+    volumes:
+      - fg_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:3000/api/healthz || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+# faire une archive des volumes
+# docker compose --profile backup run --rm forgejo-backup
+  forgejo-backup:
+    image: ubuntu:24.04
+    profiles: ["backup"]
+    restart: "no"
+    network_mode: none
+
+    volumes:
+      - fg_data:/mnt/in/data:ro
+      - ./backup:/mnt/out
+
+    command:
+      - bash
+      - -c
+      - tar -C /mnt/in/data -czf /mnt/out/data.tar.gz .
+
+# restorer les volumes depuis une archive
+# ATTENTION : le service forgejo doit etre arreté avant (docker stop forgejo)
+# docker compose --profile restore run --rm forgejo-restore
+  forgejo-restore:
+    image: ubuntu:24.04
+    profiles: ["restore"]
+    restart: "no"
+    network_mode: none
+
+    volumes:
+      - fg_data:/mnt/out/data
+      - ./backup:/mnt/in:ro
+
+    command:
+      - bash
+      - -c
+      - tar -C /mnt/out/data -xzf /mnt/in/data.tar.gz
+
+
+networks:
+  dindnet:
+    driver: bridge
+
+volumes:
+  fg_data:
+  docker_data:
+  docker_certs_ca:
+  docker_certs_client:
